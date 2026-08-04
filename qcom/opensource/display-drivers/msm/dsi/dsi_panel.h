@@ -12,6 +12,7 @@
 #include <linux/bitops.h>
 #include <linux/errno.h>
 #include <linux/backlight.h>
+#include <linux/notifier.h>
 #include <drm/drm_panel.h>
 #include <drm/msm_drm.h>
 #include <drm/msm_drm_pp.h>
@@ -167,6 +168,7 @@ struct dsi_backlight_config {
 	/* WLED params */
 	struct led_trigger *wled;
 	struct backlight_device *raw_bd;
+	bool black_frame_cleared;
 
 	/* DCS params */
 	bool lp_mode;
@@ -262,6 +264,10 @@ struct dsi_panel {
 	char fsc_rgb_order[FSC_MODE_LABEL_SIZE];
 
 	struct dsi_regulator_info power_info;
+	struct dsi_regulator_info touch_power_info;
+	struct notifier_block touch_reboot;
+	bool touch_gesture_enabled;
+	bool touch_shutdown;
 	struct dsi_backlight_config bl_config;
 	struct dsi_panel_reset_config reset_config;
 	struct dsi_pinctrl_info pinctrl;

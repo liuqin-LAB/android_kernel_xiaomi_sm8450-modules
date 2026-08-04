@@ -1325,6 +1325,7 @@ void sde_connector_destroy(struct drm_connector *connector)
 	}
 
 	c_conn = to_sde_connector(connector);
+	mi_sde_connector_unregister_esd_irq(c_conn);
 
 	/* cancel if any pending esd work */
 	sde_connector_schedule_status_work(connector, false);

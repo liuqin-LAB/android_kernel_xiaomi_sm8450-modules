@@ -35,6 +35,7 @@ struct mi_layer_state
 };
 
 int mi_sde_connector_register_esd_irq(struct sde_connector *c_conn);
+void mi_sde_connector_unregister_esd_irq(struct sde_connector *c_conn);
 
 int mi_sde_connector_update_layer_state(struct drm_connector *connector,
 		u32 mi_layer_type);

@@ -5,10 +5,12 @@
  */
 
 #include <linux/delay.h>
+#include <linux/dsi_panel_touch.h>
 #include <linux/slab.h>
 #include <linux/gpio.h>
 #include <linux/of_gpio.h>
 #include <linux/pwm.h>
+#include <linux/reboot.h>
 #include <video/mipi_display.h>
 #include <misc/isl97900_led.h>
 
@@ -45,7 +47,8 @@
 #define MIN_PREFILL_LINES      40
 #define RSCC_MODE_THRESHOLD_TIME_US 40
 #define DCS_COMMAND_THRESHOLD_TIME_US 40
-extern int ktz8866_backlight_update_status(unsigned int backlight);
+extern int ktz8866_backlight_update_status(struct dsi_panel *panel,
+		unsigned int backlight);
 
 static void dsi_dce_prepare_pps_header(char *buf, u32 pps_delay_ms)
 {
@@ -80,41 +83,42 @@ static int dsi_vdc_create_pps_buf_cmd(struct msm_display_vdc_info *vdc,
 			size);
 }
 
-static int dsi_panel_vreg_get(struct dsi_panel *panel)
+static void dsi_panel_put_vregs(struct dsi_regulator_info *info, int count)
 {
-	int rc = 0;
-	int i;
-	struct regulator *vreg = NULL;
-
-	for (i = 0; i < panel->power_info.count; i++) {
-		vreg = devm_regulator_get(panel->parent,
-					  panel->power_info.vregs[i].vreg_name);
-		rc = PTR_ERR_OR_ZERO(vreg);
-		if (rc) {
-			DSI_ERR("failed to get %s regulator\n",
-			       panel->power_info.vregs[i].vreg_name);
-			goto error_put;
-		}
-		panel->power_info.vregs[i].vreg = vreg;
+	while (count--) {
+		devm_regulator_put(info->vregs[count].vreg);
+		info->vregs[count].vreg = NULL;
 	}
-
-	return rc;
-error_put:
-	for (i = i - 1; i >= 0; i--) {
-		devm_regulator_put(panel->power_info.vregs[i].vreg);
-		panel->power_info.vregs[i].vreg = NULL;
-	}
-	return rc;
 }
 
-static int dsi_panel_vreg_put(struct dsi_panel *panel)
+static int dsi_panel_get_vregs(struct dsi_panel *panel, struct dsi_regulator_info *info)
 {
-	int rc = 0;
 	int i;
 
-	for (i = panel->power_info.count - 1; i >= 0; i--)
-		devm_regulator_put(panel->power_info.vregs[i].vreg);
+	for (i = 0; i < info->count; i++) {
+		struct dsi_vreg *vreg = &info->vregs[i];
 
+		vreg->vreg = devm_regulator_get(panel->parent, vreg->vreg_name);
+		if (IS_ERR(vreg->vreg)) {
+			DSI_ERR("failed to get %s regulator\n", vreg->vreg_name);
+			dsi_panel_put_vregs(info, i);
+			return PTR_ERR(vreg->vreg);
+		}
+	}
+	return 0;
+}
+
+static int dsi_panel_vreg_get(struct dsi_panel *panel)
+{
+	int rc;
+
+	rc = dsi_panel_get_vregs(panel, &panel->power_info);
+	if (rc)
+		return rc;
+
+	rc = dsi_panel_get_vregs(panel, &panel->touch_power_info);
+	if (rc)
+		dsi_panel_put_vregs(&panel->power_info, panel->power_info.count);
 	return rc;
 }
 
@@ -363,7 +367,7 @@ static int dsi_panel_power_on(struct dsi_panel *panel)
 {
 	int rc = 0;
 
-	if(panel->mi_cfg.is_tddi_flag) {
+	if (panel->mi_cfg.is_tddi_flag && !panel->touch_power_info.count) {
 		if (!panel->mi_cfg.tddi_doubleclick_flag || panel->mi_cfg.panel_dead_flag) {
 			rc = dsi_pwr_enable_regulator(&panel->power_info, true);
 			if (panel->mi_cfg.panel_dead_flag) {
@@ -385,6 +389,12 @@ static int dsi_panel_power_on(struct dsi_panel *panel)
 		DSI_ERR("[%s] failed to enable vregs, rc=%d\n",
 				panel->name, rc);
 		goto exit;
+	}
+
+	if (panel->touch_power_info.refcount) {
+		rc = dsi_pwr_enable_regulator(&panel->touch_power_info, false);
+		if (rc)
+			goto error_disable_vregs;
 	}
 
 	rc = dsi_panel_set_pinctrl_state(panel, true);
@@ -423,6 +433,20 @@ exit:
 static int dsi_panel_power_off(struct dsi_panel *panel)
 {
 	int rc = 0;
+	bool keep_touch = panel->touch_power_info.count &&
+		READ_ONCE(panel->touch_gesture_enabled) &&
+		!panel->touch_shutdown &&
+		!atomic_read(&panel->esd_recovery_pending);
+	int touch_rc = 0;
+
+	/* Transfer the gesture regulator votes before releasing panel power. */
+	if (keep_touch && !panel->touch_power_info.refcount) {
+		touch_rc = dsi_pwr_enable_regulator(&panel->touch_power_info, true);
+		if (touch_rc)
+			keep_touch = false;
+	} else if (!keep_touch && panel->touch_power_info.refcount) {
+		touch_rc = dsi_pwr_enable_regulator(&panel->touch_power_info, false);
+	}
 
 	if (gpio_is_valid(panel->reset_config.disp_en_gpio))
 		gpio_set_value(panel->reset_config.disp_en_gpio, 0);
@@ -439,18 +463,20 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 		mdelay(2);
 	}
 
-	if (panel->mi_cfg.is_tddi_flag) {
+	if (panel->mi_cfg.is_tddi_flag && !panel->touch_power_info.count) {
 		if (!panel->mi_cfg.tddi_doubleclick_flag || panel->mi_cfg.panel_dead_flag) {
 			if (gpio_is_valid(panel->reset_config.reset_gpio) && !panel->reset_gpio_always_on) {
 				gpio_set_value(panel->reset_config.reset_gpio, 0);
 			}
 		} else if (panel->mi_cfg.tddi_doubleclick_flag &&
-				mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M80_PANEL_PA) {
-			    DSI_ERR("M80 dont reset !!\n");
+				(mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M80_PANEL_PA ||
+				 mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M81_PANEL_PA ||
+				 mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M81_PANEL_PB)) {
+			DSI_INFO("keep TDDI reset high for double-tap wake\n");
 		}
 	} else {
 		if (gpio_is_valid(panel->reset_config.reset_gpio) &&
-						!panel->reset_gpio_always_on)
+						!panel->reset_gpio_always_on && !keep_touch)
 			gpio_set_value(panel->reset_config.reset_gpio, 0);
 	}
 
@@ -466,14 +492,14 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 	if (mi_get_panel_id_by_dsi_panel(panel) == M16T_PANEL_PB){
 		mdelay(1);
 	}
-	rc = dsi_panel_set_pinctrl_state(panel, false);
+	rc = keep_touch ? 0 : dsi_panel_set_pinctrl_state(panel, false);
 	if (rc) {
 		DSI_ERR("[%s] failed set pinctrl state, rc=%d\n", panel->name,
 		       rc);
 	}
 
 
-	if (panel->mi_cfg.is_tddi_flag) {
+	if (panel->mi_cfg.is_tddi_flag && !panel->touch_power_info.count) {
 		if(!panel->mi_cfg.tddi_doubleclick_flag || panel->mi_cfg.panel_dead_flag) {
 			rc = dsi_pwr_enable_regulator(&panel->power_info, false);
 			if (rc) {
@@ -490,8 +516,40 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 	if (rc)
 		DSI_ERR("[%s] failed to enable vregs, rc=%d\n",
 				panel->name, rc);
-	return rc;
+	return rc ?: touch_rc;
 }
+
+static int dsi_panel_touch_reboot(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct dsi_panel *panel = container_of(nb, struct dsi_panel, touch_reboot);
+
+	mutex_lock(&panel->panel_lock);
+	panel->touch_shutdown = true;
+	/* DRM may already have blanked the panel before device shutdown. */
+	if (panel->touch_power_info.refcount) {
+		if (gpio_is_valid(panel->reset_config.reset_gpio) &&
+				!panel->reset_gpio_always_on)
+			gpio_set_value(panel->reset_config.reset_gpio, 0);
+		dsi_panel_set_pinctrl_state(panel, false);
+		dsi_pwr_enable_regulator(&panel->touch_power_info, false);
+	}
+	mutex_unlock(&panel->panel_lock);
+	return NOTIFY_DONE;
+}
+
+void dsi_panel_set_touch_gesture(struct drm_panel *drm_panel, bool enabled)
+{
+	struct dsi_panel *panel;
+
+	if (!drm_panel)
+		return;
+	panel = container_of(drm_panel, struct dsi_panel, drm_panel);
+
+	/* Touch callbacks can run from a panel notifier with panel_lock held. */
+	WRITE_ONCE(panel->touch_gesture_enabled, enabled);
+}
+EXPORT_SYMBOL_GPL(dsi_panel_set_touch_gesture);
 
 int dsi_panel_tx_cmd_set(struct dsi_panel *panel,
 				enum dsi_cmd_set_type type)
@@ -717,7 +775,7 @@ int dsi_panel_update_backlight(struct dsi_panel *panel,
 		rc = mipi_dsi_dcs_subtype_set_display_brightness(dsi, bl_lvl,
 						panel->bl_config.bl_dcs_subtype);
 	else {
-		if (!(mi_get_panel_id_by_dsi_panel(panel) == M80_PANEL_PA)) {
+		if (mi_get_panel_id_by_dsi_panel(panel) != M80_PANEL_PA) {
 			rc = mipi_dsi_dcs_set_display_brightness(dsi, bl_lvl);
 		} else {
 			DSI_INFO("project m80 panel is LCD,skip mipi_dsi_dcs_set_display_brightness\n");
@@ -821,8 +879,12 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 
 	DSI_DEBUG("backlight type:%d lvl:%d\n", bl->type, bl_lvl);
 
-	if (0 == bl_lvl && (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M80_PANEL_PA)){
+	if (bl_lvl == 0 &&
+			(mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M80_PANEL_PA ||
+			 mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M81_PANEL_PA ||
+			 mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M81_PANEL_PB)) {
 		DSI_INFO("set insert black screen\n");
+		bl->black_frame_cleared = false;
 		dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_INSERT_BLACK);
 		usleep_range((6 * 1000),(6 * 1000) + 10);
 	}
@@ -835,9 +897,11 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		rc = dsi_panel_update_backlight(panel, bl_lvl);
 		break;
 	case DSI_BACKLIGHT_EXTERNAL:
-		if(mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M80_PANEL_PA || 
-			mi_get_panel_id(panel->mi_cfg.mi_panel_id) == PANEL_ID_INVALID) {
-			rc = ktz8866_backlight_update_status(bl_lvl);
+		if (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M80_PANEL_PA ||
+				mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M81_PANEL_PA ||
+				mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M81_PANEL_PB ||
+				mi_get_panel_id(panel->mi_cfg.mi_panel_id) == PANEL_ID_INVALID) {
+			rc = ktz8866_backlight_update_status(panel, bl_lvl);
 		}
 		break;
 	case DSI_BACKLIGHT_PWM:
@@ -857,7 +921,14 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		rc = -ENOTSUPP;
 	}
 
-	mi_dsi_panel_update_last_bl_level(panel, bl_lvl);
+	if (!rc) {
+		if (bl_lvl && !bl->black_frame_cleared &&
+		    (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M81_PANEL_PA ||
+		     mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M81_PANEL_PB))
+			bl->black_frame_cleared = !dsi_panel_tx_cmd_set(panel,
+					DSI_CMD_SET_DISABLE_INSERT_BLACK);
+		mi_dsi_panel_update_last_bl_level(panel, bl_lvl);
+	}
 
 	return rc;
 }
@@ -2173,7 +2244,8 @@ const char *cmd_set_prop_map[DSI_CMD_SET_MAX] = {
 	"mi,mdss-dsi-fps-120-gamma-command",
 	"mi,mdss-dsi-fps-90-gamma-command",
 	"mi,mdss-dsi-fps-60-gamma-command",
-	/*match frame  120HZ/90HZ/60HZ/50Hz/48Hz/30Hz*/
+	/*match frame  144Hz/120Hz/90Hz/60Hz/50Hz/48Hz/30Hz*/
+	"qcom,mdss-dsi-dispparam-pen-144hz-command",
 	"qcom,mdss-dsi-dispparam-pen-120hz-command",
 	"qcom,mdss-dsi-dispparam-pen-90hz-command",
 	"qcom,mdss-dsi-dispparam-pen-60hz-command",
@@ -2279,6 +2351,7 @@ const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
 	"mi,mdss-dsi-fps-120-gamma-command-state",
 	"mi,mdss-dsi-fps-90-gamma-command-state",
 	"mi,mdss-dsi-fps-60-gamma-command-state",
+	"qcom,mdss-dsi-dispparam-pen-144hz-command-state",
 	"qcom,mdss-dsi-dispparam-pen-120hz-command-state",
 	"qcom,mdss-dsi-dispparam-pen-90hz-command-state",
 	"qcom,mdss-dsi-dispparam-pen-60hz-command-state",
@@ -2715,8 +2788,13 @@ static int dsi_panel_parse_jitter_config(
 
 static int dsi_panel_parse_power_cfg(struct dsi_panel *panel)
 {
-	int rc = 0;
+	const char *prop = "mi,touch-gesture-supply";
+	struct dsi_parser_utils *utils = &panel->utils;
+	struct dsi_regulator_info *power = &panel->power_info;
+	struct dsi_vreg *touch;
+	const char *name;
 	char *supply_name;
+	int count, i, j, rc;
 
 	if (panel->host_config.ext_bridge_mode)
 		return 0;
@@ -2726,15 +2804,45 @@ static int dsi_panel_parse_power_cfg(struct dsi_panel *panel)
 	else
 		supply_name = "qcom,panel-sec-supply-entries";
 
-	rc = dsi_pwr_of_get_vreg_data(&panel->utils,
-			&panel->power_info, supply_name);
+	rc = dsi_pwr_of_get_vreg_data(utils, power, supply_name);
 	if (rc) {
 		DSI_ERR("[%s] failed to parse vregs\n", panel->name);
-		goto error;
+		return rc;
 	}
+	if (!utils->read_bool(utils->data, prop))
+		return 0;
 
-error:
-	return rc;
+	count = utils->count_strings(utils->data, prop);
+	if (count <= 0 || count > power->count)
+		return -EINVAL;
+	touch = kcalloc(count, sizeof(*touch), GFP_KERNEL);
+	if (!touch)
+		return -ENOMEM;
+
+	for (i = 0; i < count; i++) {
+		if (count == 1)
+			rc = utils->read_string(utils->data, prop, &name);
+		else
+			rc = utils->read_string_index(utils->data, prop, i, &name);
+		if (rc || !name)
+			goto invalid;
+		for (j = 0; j < i; j++)
+			if (!strcmp(name, touch[j].vreg_name))
+				goto invalid;
+		for (j = 0; j < power->count; j++)
+			if (!strcmp(name, power->vregs[j].vreg_name))
+				break;
+		if (j == power->count)
+			goto invalid;
+		touch[i] = power->vregs[j];
+	}
+	panel->touch_power_info.vregs = touch;
+	panel->touch_power_info.count = count;
+	return 0;
+
+invalid:
+	kfree(touch);
+	return -EINVAL;
 }
 
 int dsi_panel_get_io_resources(struct dsi_panel *panel,
@@ -4119,8 +4227,11 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	}
 
 	rc = panel->panel_ops.parse_power_cfg(panel);
-	if (rc)
+	if (rc) {
 		DSI_ERR("failed to parse power config, rc=%d\n", rc);
+		if (utils->read_bool(utils->data, "mi,touch-gesture-supply"))
+			goto error;
+	}
 
 	rc = dsi_panel_parse_bl_config(panel);
 	if (rc) {
@@ -4171,26 +4282,44 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 			NULL, DRM_MODE_CONNECTOR_DSI);
 	panel->mipi_device.dev.of_node = of_node;
 
-	drm_panel_add(&panel->drm_panel);
-
 	mutex_init(&panel->panel_lock);
+	if (panel->touch_power_info.count) {
+		panel->touch_reboot.notifier_call = dsi_panel_touch_reboot;
+		rc = register_reboot_notifier(&panel->touch_reboot);
+		if (rc) {
+			dsi_panel_put_vregs(&panel->touch_power_info, panel->touch_power_info.count);
+			dsi_panel_put_vregs(&panel->power_info, panel->power_info.count);
+			goto error;
+		}
+	}
+	drm_panel_add(&panel->drm_panel);
 
 	mi_dsi_panel_init(panel);
 
 	return panel;
 error:
+	kfree(panel->touch_power_info.vregs);
+	kfree(panel->power_info.vregs);
 	kfree(panel);
 	return ERR_PTR(rc);
 }
 
 void dsi_panel_put(struct dsi_panel *panel)
 {
+	if (panel->touch_power_info.count)
+		unregister_reboot_notifier(&panel->touch_reboot);
 	drm_panel_remove(&panel->drm_panel);
 
 	/* free resources allocated for ESD check */
 	dsi_panel_esd_config_deinit(&panel->esd_config);
 
 	kfree(panel->avr_caps.avr_step_fps_list);
+	if (panel->touch_power_info.refcount)
+		dsi_pwr_enable_regulator(&panel->touch_power_info, false);
+	dsi_panel_put_vregs(&panel->touch_power_info, panel->touch_power_info.count);
+	dsi_panel_put_vregs(&panel->power_info, panel->power_info.count);
+	kfree(panel->touch_power_info.vregs);
+	kfree(panel->power_info.vregs);
 	kfree(panel);
 }
 
@@ -4269,6 +4398,9 @@ int dsi_panel_drv_deinit(struct dsi_panel *panel)
 		DSI_ERR("[%s] failed to unregister backlight, rc=%d\n",
 		       panel->name, rc);
 
+	if (panel->touch_power_info.refcount)
+		dsi_pwr_enable_regulator(&panel->touch_power_info, false);
+
 	rc = panel->panel_ops.gpio_release(panel);
 	if (rc)
 		DSI_ERR("[%s] failed to release gpios, rc=%d\n", panel->name,
@@ -4278,10 +4410,6 @@ int dsi_panel_drv_deinit(struct dsi_panel *panel)
 	if (rc)
 		DSI_ERR("[%s] failed to deinit gpios, rc=%d\n", panel->name,
 		       rc);
-
-	rc = dsi_panel_vreg_put(panel);
-	if (rc)
-		DSI_ERR("[%s] failed to put regs, rc=%d\n", panel->name, rc);
 
 	panel->host = NULL;
 	memset(&panel->mipi_device, 0x0, sizeof(panel->mipi_device));
@@ -5715,7 +5843,9 @@ int dsi_panel_post_enable(struct dsi_panel *panel)
 		       panel->name, rc);
 		goto error;
 	}
-	if((mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M80_PANEL_PA)) {
+	if (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M80_PANEL_PA ||
+			mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M81_PANEL_PA ||
+			mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M81_PANEL_PB) {
 		rc = mi_dsi_panel_match_fps_pen_setting(panel, panel->cur_mode);
 		if (rc) {
 			DSI_ERR("[%s] failed to update TP fps code setting, rc=%d\n",
@@ -5821,6 +5951,7 @@ int dsi_panel_disable(struct dsi_panel *panel)
 		}
 	}
 	panel->panel_initialized = false;
+	panel->bl_config.black_frame_cleared = false;
 	panel->power_mode = SDE_MODE_DPMS_OFF;
 
 	mi_cfg->feature_val[DISP_FEATURE_HBM] = FEATURE_OFF;

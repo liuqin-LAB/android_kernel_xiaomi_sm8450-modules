@@ -381,8 +381,10 @@ int dsi_pwr_enable_regulator(struct dsi_regulator_info *regs, bool enable)
 	if (enable) {
 		if (regs->refcount == 0) {
 			rc = dsi_pwr_enable_vregs(regs, true);
-			if (rc)
+			if (rc) {
 				DSI_ERR("failed to enable regulators\n");
+				return rc;
+			}
 		}
 		regs->refcount++;
 	} else {

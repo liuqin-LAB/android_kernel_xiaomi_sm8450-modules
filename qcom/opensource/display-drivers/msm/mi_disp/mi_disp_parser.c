@@ -22,44 +22,55 @@
 #define SMEM_SW_DISPLAY_LOCKDOWN_TABLE 500
 #define SMEM_SW_DISPLAY_VDC_TABLE 501
 
+static int mi_dsi_panel_parse_esd_irq(struct dsi_panel *panel, const char *name,
+		int *gpio, int *irq, int *flags)
+{
+	struct of_phandle_args args;
+	struct dsi_parser_utils *utils = &panel->utils;
+	int rc;
+
+	*gpio = of_get_named_gpio(utils->data, name, 0);
+	if (!gpio_is_valid(*gpio))
+		return -EINVAL;
+
+	rc = gpio_to_irq(*gpio);
+	if (rc <= 0)
+		return rc ? rc : -EINVAL;
+	*irq = rc;
+	if (!of_parse_phandle_with_args(utils->data, name, "#gpio-cells", 0, &args)) {
+		if (args.args_count > 1)
+			*flags = args.args[1];
+		of_node_put(args.np);
+	}
+
+	rc = devm_gpio_request_one(panel->parent, *gpio, GPIOF_IN, name);
+	if (rc) {
+		*irq = 0;
+		DISP_ERROR("Failed to request esd irq gpio %d, rc=%d\n", *gpio, rc);
+	}
+	return rc;
+}
+
 int mi_dsi_panel_parse_esd_gpio_config(struct dsi_panel *panel)
 {
-	int rc = 0;
-	struct dsi_parser_utils *utils = &panel->utils;
-	struct mi_dsi_panel_cfg *mi_cfg = &panel->mi_cfg;
+	struct mi_dsi_panel_cfg *cfg = &panel->mi_cfg;
+	int rc, second_rc;
 
-	mi_cfg->esd_err_irq_gpio = of_get_named_gpio_flags(
-			utils->data, "mi,esd-err-irq-gpio",
-			0, (enum of_gpio_flags *)&(mi_cfg->esd_err_irq_flags));
-	if (gpio_is_valid(mi_cfg->esd_err_irq_gpio)) {
-		mi_cfg->esd_err_irq = gpio_to_irq(mi_cfg->esd_err_irq_gpio);
-		rc = gpio_request(mi_cfg->esd_err_irq_gpio, "esd_err_irq_gpio");
-		if (rc)
-			DISP_ERROR("Failed to request esd irq gpio %d, rc=%d\n",
-				mi_cfg->esd_err_irq_gpio, rc);
-		else
-			gpio_direction_input(mi_cfg->esd_err_irq_gpio);
-	} else {
-		rc = -EINVAL;
-	}
+	rc = mi_dsi_panel_parse_esd_irq(panel, "mi,esd-err-irq-gpio",
+			&cfg->esd_err_irq_gpio, &cfg->esd_err_irq, &cfg->esd_err_irq_flags);
 
-	if( !strcmp(panel->name,"xiaomi m80 42 02 0a video mode dual dsi dphy panel")){
-		mi_cfg->esd_err_irq_gpio_second = of_get_named_gpio_flags(
-			utils->data, "mi,esd-err-irq-gpio-second",
-			0, (enum of_gpio_flags *)&(mi_cfg->esd_err_irq_flags_second));
-		if (gpio_is_valid(mi_cfg->esd_err_irq_gpio_second)) {
-			mi_cfg->esd_err_irq_second = gpio_to_irq(mi_cfg->esd_err_irq_gpio_second);
-			rc = gpio_request(mi_cfg->esd_err_irq_gpio_second, "esd_err_irq_gpio_second");
-			if (rc)
-				DISP_ERROR("Failed to request esd irq gpio second %d, rc=%d\n",
-					mi_cfg->esd_err_irq_gpio_second, rc);
-			else
-				gpio_direction_input(mi_cfg->esd_err_irq_gpio_second);
-		} else {
-			rc = -EINVAL;
-		}
+	if (!strcmp(panel->name,
+			"xiaomi m80 42 02 0a video mode dual dsi dphy panel") ||
+	    !strcmp(panel->name,
+			"xiaomi m81 36 02 0a dualdsi dsc lcd video panel") ||
+	    !strcmp(panel->name,
+			"xiaomi m81 42 02 0b dualdsi dsc lcd video panel")) {
+		second_rc = mi_dsi_panel_parse_esd_irq(panel,
+				"mi,esd-err-irq-gpio-second", &cfg->esd_err_irq_gpio_second,
+				&cfg->esd_err_irq_second, &cfg->esd_err_irq_flags_second);
+		if (second_rc)
+			return second_rc;
 	}
-	
 	return rc;
 }
 
@@ -173,18 +184,28 @@ static void mi_dsi_panel_parse_lockdown_config(struct dsi_panel *panel)
 	void *lockdown_ptr = NULL;
 	struct mi_dsi_panel_cfg *mi_cfg = &panel->mi_cfg;
 
-	int i =0;
+	size_t i = 0;
+	const size_t lockdown_size =
+			sizeof(mi_cfg->lockdown_cfg.lockdown_param);
+	enum mi_project_panel_id panel_id =
+			mi_get_panel_id(panel->mi_cfg.mi_panel_id);
+
 	DISP_ERROR("lockdown kernel  debug start !! \n");
-	if (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == M80_PANEL_PA) {
-		DISP_ERROR("M80 product lockdown kernel get !! \n");
+	if (panel_id == M80_PANEL_PA || panel_id == M81_PANEL_PA ||
+			panel_id == M81_PANEL_PB) {
+		DISP_ERROR("LCD product lockdown kernel get !! \n");
 		lockdown_ptr = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_SW_DISPLAY_LOCKDOWN_TABLE, &item_size);
-		if (!IS_ERR(lockdown_ptr) && item_size > 0) {
-			DISP_ERROR("M80 lockdown data size= %d\n",item_size);
-			memcpy(mi_cfg->lockdown_cfg.lockdown_param, lockdown_ptr, item_size);
+		if (!IS_ERR(lockdown_ptr) && item_size >= lockdown_size) {
+			DISP_ERROR("LCD lockdown data size= %zu\n", item_size);
+			memcpy(mi_cfg->lockdown_cfg.lockdown_param, lockdown_ptr,
+					lockdown_size);
+		} else {
+			DISP_ERROR("failed to read %zu-byte LCD lockdown data\n",
+					lockdown_size);
 		}
-		for (i=0; i<8 ; i++)
-		{
-			DISP_ERROR("M80 lockdown data mi_cfg->lockdown_cfg.lockdown_param[%d] = 0x%0x\n",i, mi_cfg->lockdown_cfg.lockdown_param[i]);
+		for (i = 0; i < lockdown_size; i++) {
+			DISP_ERROR("LCD lockdown data mi_cfg->lockdown_cfg.lockdown_param[%zu] = 0x%0x\n",
+				i, mi_cfg->lockdown_cfg.lockdown_param[i]);
 		}
 	}
 }
@@ -507,4 +528,3 @@ int mi_dsi_panel_parse_config(struct dsi_panel *panel)
 
 	return rc;
 }
-

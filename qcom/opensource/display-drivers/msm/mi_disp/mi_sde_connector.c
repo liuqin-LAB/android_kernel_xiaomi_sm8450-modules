@@ -102,51 +102,71 @@ static irqreturn_t mi_esd_err_irq_handle(int irq, void *data)
 }
 
 
+void mi_sde_connector_unregister_esd_irq(struct sde_connector *c_conn)
+{
+	struct dsi_display *display = c_conn->display;
+	struct mi_dsi_panel_cfg *cfg;
+	struct dsi_panel *panel;
+	int irq = 0, irq_second = 0;
+
+	if (c_conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
+	    !display || !display->panel)
+		return;
+
+	panel = display->panel;
+	cfg = &panel->mi_cfg;
+	dsi_panel_acquire_panel_lock(panel);
+	mi_dsi_panel_esd_irq_ctrl_locked(panel, false);
+	if (cfg->esd_err_registered) {
+		irq = cfg->esd_err_irq;
+		cfg->esd_err_registered = false;
+	}
+	if (cfg->esd_err_registered_second) {
+		irq_second = cfg->esd_err_irq_second;
+		cfg->esd_err_registered_second = false;
+	}
+	dsi_panel_release_panel_lock(panel);
+	if (irq)
+		free_irq(irq, c_conn);
+	if (irq_second)
+		free_irq(irq_second, c_conn);
+}
+
 int mi_sde_connector_register_esd_irq(struct sde_connector *c_conn)
 {
-	struct dsi_display *display = c_conn ? (c_conn->display) : NULL;
-	int rc = 0;
+	struct dsi_display *display = c_conn->display;
+	struct mi_dsi_panel_cfg *cfg;
+	int rc;
 
-	/* register esd irq and enable it after panel enabled */
-	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
-		if (!display || !display->panel) {
-			DISP_ERROR("invalid display/panel\n");
-			return -EINVAL;
-		}
-		if (display->panel->mi_cfg.esd_err_irq_gpio > 0) {
-			rc = request_threaded_irq(display->panel->mi_cfg.esd_err_irq,
+	if (c_conn->connector_type != DRM_MODE_CONNECTOR_DSI)
+		return 0;
+	if (!display || !display->panel)
+		return -EINVAL;
+
+	cfg = &display->panel->mi_cfg;
+	if (cfg->esd_err_irq > 0) {
+		rc = request_threaded_irq(cfg->esd_err_irq,
 				NULL, mi_esd_err_irq_handle,
-				display->panel->mi_cfg.esd_err_irq_flags,
+				cfg->esd_err_irq_flags | IRQF_ONESHOT | IRQF_NO_AUTOEN,
 				"esd_err_irq", c_conn);
-			if (rc) {
-				DISP_ERROR("%s display register esd irq failed\n",
-					display->display_type);
-			} else {
-				DISP_INFO("%s display register esd irq success\n",
-					display->display_type);
-				disable_irq(display->panel->mi_cfg.esd_err_irq);
-			}
-		}
-			
-		if (mi_get_panel_id(display->panel->mi_cfg.mi_panel_id) == M80_PANEL_PA){
-			if (display->panel->mi_cfg.esd_err_irq_gpio_second > 0) {
-				rc = request_threaded_irq(display->panel->mi_cfg.esd_err_irq_second,
-					NULL, mi_esd_err_irq_handle,
-					display->panel->mi_cfg.esd_err_irq_flags_second,
-					"esd_err_irq_second", c_conn);
-				if (rc) {
-					DISP_ERROR("%s display register esd irq second failed\n",
-						display->display_type);
-				} else {
-					DISP_INFO("%s display register esd irq second success\n",
-						display->display_type);
-					disable_irq(display->panel->mi_cfg.esd_err_irq_second);
-				}
-			}
-		}
+		if (rc)
+			return rc;
+		cfg->esd_err_registered = true;
 	}
 
-	return rc;
+	if (cfg->esd_err_irq_second > 0) {
+		rc = request_threaded_irq(cfg->esd_err_irq_second,
+				NULL, mi_esd_err_irq_handle,
+				cfg->esd_err_irq_flags_second | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				"esd_err_irq_second", c_conn);
+		if (rc) {
+			mi_sde_connector_unregister_esd_irq(c_conn);
+			return rc;
+		}
+		cfg->esd_err_registered_second = true;
+	}
+
+	return 0;
 }
 
 #if MI_DISP_DEBUGFS_ENABLE
@@ -397,7 +417,10 @@ int mi_sde_connector_update_layer_state(struct drm_connector *connector,
 
 	if (connector->connector_type == DRM_MODE_CONNECTOR_DSI) {
 		display = (struct dsi_display *)c_conn->display;
-		if (display)
+		if (display && display->panel &&
+				mi_get_panel_id_by_dsi_panel(display->panel) != M80_PANEL_PA &&
+				mi_get_panel_id_by_dsi_panel(display->panel) != M81_PANEL_PA &&
+				mi_get_panel_id_by_dsi_panel(display->panel) != M81_PANEL_PB)
 			mi_sde_connector_update_aod_status(connector, !cur_flags.aod_flag);
 	}
 
@@ -467,4 +490,3 @@ int mi_sde_connector_flat_fence(struct drm_connector *connector)
 
 	return rc;
 }
-

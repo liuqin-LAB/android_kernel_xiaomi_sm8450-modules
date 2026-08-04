@@ -149,6 +149,8 @@ struct mi_dsi_panel_cfg {
 	int esd_err_irq;
 	int esd_err_irq_flags;
 	bool esd_err_enabled;
+	bool esd_err_registered;
+	bool esd_err_wake_enabled;
 
 
 	/* indicate esd check gpio and config irq */
@@ -156,6 +158,8 @@ struct mi_dsi_panel_cfg {
 	int esd_err_irq_second;
 	int esd_err_irq_flags_second;
 	bool esd_err_enabled_second;
+	bool esd_err_registered_second;
+	bool esd_err_wake_enabled_second;
 
 	/* brightness control */
 	u32 last_bl_level;
