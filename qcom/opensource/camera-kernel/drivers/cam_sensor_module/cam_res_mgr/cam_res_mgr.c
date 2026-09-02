@@ -726,7 +726,7 @@ static int cam_res_mgr_shared_pinctrl_init(
 	cam_res->pinctrl = devm_pinctrl_get(dev);
 	if (IS_ERR_OR_NULL(cam_res->pinctrl)) {
 		CAM_ERR(CAM_RES, "Pinctrl not available");
-		return -EINVAL;
+		return cam_res->pinctrl ? PTR_ERR(cam_res->pinctrl) : -ENODEV;
 	}
 
 	for (i = 0; i < dt->num_shared_pctrl_gpio; i++) {
@@ -747,18 +747,18 @@ static int cam_res_mgr_shared_pinctrl_init(
 		cam_res->pctrl_res[i].active =
 			pinctrl_lookup_state(cam_res->pinctrl,
 			pctrl_active);
-		if (IS_ERR_OR_NULL(cam_res->pctrl_res[i].active)) {
+		if (IS_ERR(cam_res->pctrl_res[i].active)) {
 			CAM_ERR(CAM_RES,
-				"Failed to get the active state pinctrl handle");
-			return -EINVAL;
+				"Failed to get pinctrl state %s", pctrl_active);
+			return PTR_ERR(cam_res->pctrl_res[i].active);
 		}
 		cam_res->pctrl_res[i].suspend =
 			pinctrl_lookup_state(cam_res->pinctrl,
 			pctrl_suspend);
-		if (IS_ERR_OR_NULL(cam_res->pctrl_res[i].active)) {
+		if (IS_ERR(cam_res->pctrl_res[i].suspend)) {
 			CAM_ERR(CAM_RES,
-				"Failed to get the active state pinctrl handle");
-			return -EINVAL;
+				"Failed to get pinctrl state %s", pctrl_suspend);
+			return PTR_ERR(cam_res->pctrl_res[i].suspend);
 		}
 		cam_res->pctrl_res[i].pstatus = PINCTRL_STATUS_GOT;
 	}
@@ -923,6 +923,7 @@ static int cam_res_mgr_component_bind(struct device *dev,
 		CAM_ERR(CAM_RES,
 			"Error in parsing device tree, rc: %d", rc);
 		kfree(cam_res);
+		cam_res = NULL;
 		return rc;
 	}
 
